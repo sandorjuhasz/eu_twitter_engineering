@@ -26,6 +26,8 @@ def main():
 
     med = np.empty(k)
     mad = np.empty(k)
+    den = np.empty(k)
+    scale_method = []
     counts = np.bincount(np.asarray(labels), minlength=k)
     for t in range(k):
         d = np.asarray(distances[labels == t], dtype=np.float32)
@@ -33,12 +35,28 @@ def main():
             raise RuntimeError(f"Empty topic {t}")
         med[t] = np.median(d)
         mad[t] = np.median(np.abs(d - med[t]))
-        if mad[t] <= 0:
-            raise RuntimeError(f"Non-positive MAD for topic {t}")
+        if not np.isfinite(d).all():
+            raise RuntimeError(f"Non-finite distances for topic {t}")
+        if mad[t] > 0:
+            den[t] = MAD_SCALE * mad[t]
+            method = "mad"
+        else:
+            q25, q75 = np.quantile(d, [0.25, 0.75])
+            iqr = q75 - q25
+            if iqr > 0:
+                den[t] = iqr / 1.349
+                method = "iqr"
+            elif np.ptp(d) > 0:
+                den[t] = np.std(d, dtype=np.float64)
+                method = "std"
+            else:
+                den[t] = 1.0  # Constant distances yield exactly zero scores.
+                method = "constant"
+            print(f"WARNING: topic {t}: MAD=0; fallback={method}; n={len(d):,}", flush=True)
+        scale_method.append(method)
 
     zpath = FINAL / f"robust_z_k{k}.npy"
     z = np.lib.format.open_memmap(zpath, mode="w+", dtype=np.float32, shape=(n,))
-    den = MAD_SCALE * mad
     for s in range(0, n, ASSIGN_CHUNK_SIZE):
         e = min(s + ASSIGN_CHUNK_SIZE, n)
         lab = np.asarray(labels[s:e], dtype=np.intp)
@@ -50,7 +68,7 @@ def main():
     cutoff = float(np.quantile(np.asarray(z), LOW_CONFIDENCE_QUANTILE))
     lpath = FINAL / f"low_confidence_k{k}.npy"
     low = np.lib.format.open_memmap(lpath, mode="w+", dtype=np.bool_, shape=(n,))
-    low[:] = np.asarray(z) >= cutoff
+    low[:] = (np.asarray(z) >= cutoff) & (np.asarray(z) > 0)
     low.flush()
 
     rows = []
@@ -65,6 +83,8 @@ def main():
             "share": counts[t] / n,
             "median_assigned_distance": med[t],
             "mad_assigned_distance": mad[t],
+            "scale_method": scale_method[t],
+            "effective_distance_scale": den[t] if scale_method[t] != "constant" else 0.0,
             "mean_assigned_distance": float(d.mean()),
             "mean_robust_z": float(zz.mean()),
             "median_robust_z": float(np.median(zz)),
@@ -82,6 +102,9 @@ def main():
             "mad_scale": MAD_SCALE,
             "low_confidence_quantile": LOW_CONFIDENCE_QUANTILE,
             "robust_z_cutoff": cutoff,
+            "scale_fallback_order": ["mad", "iqr", "std", "constant"],
+            "low_confidence_rule": "z >= cutoff and z > 0",
+            "scale_method_counts": {m: scale_method.count(m) for m in sorted(set(scale_method))},
         }, indent=2),
         encoding="utf-8",
     )
