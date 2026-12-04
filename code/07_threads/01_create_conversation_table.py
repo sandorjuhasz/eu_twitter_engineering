@@ -20,11 +20,18 @@ reconstruction.
 
 All tweets are first deduplicated at the city × tweet_id level.
 
+A tweet without conversation_id gets its own tweet_id as conversation_id
+(n_tweets_imputed counts these tweets per thread). Because a conversation's id
+is its root's tweet_id, a root with a missing conversation_id joins the thread
+of its replies; any other such tweet becomes a single-tweet thread. Retweets
+are not imputed.
+
 Within each conversation, observed non-retweet tweet texts are concatenated
 in chronological order and separated by a single space.
 
 The resulting table contains:
-    - number of observed non-retweet tweets
+    - number of observed non-retweet tweets, and the total including a
+      root reconstructed from retweets (n_tweets_total)
     - number of replies
     - number of quote tweets
     - number of distinct users
@@ -149,7 +156,13 @@ run_step(
     )
         city,
         tweet_id,
-        conversation_id,
+        -- A missing conversation_id is replaced by the tweet's own id: a root
+        -- tweet then joins the thread of its replies (their conversation_id is
+        -- the root's tweet_id), any other tweet becomes a single-tweet thread.
+        COALESCE(conversation_id, tweet_id)
+            AS conversation_id,
+        (conversation_id IS NULL)
+            AS conversation_id_imputed,
         user_id,
         created_at,
         tweet_type,
@@ -157,11 +170,16 @@ run_step(
 
     FROM {TWEET_TABLE}
 
+    -- Retweets are not imputed: they never enter the thread text, and root
+    -- reconstruction uses only retweets with an observed conversation_id.
     WHERE conversation_id IS NOT NULL
+       OR LOWER(TRIM(tweet_type)) <> 'retweet'
 
     ORDER BY
         city,
         tweet_id,
+        -- a row with an observed conversation_id is preferred
+        (conversation_id IS NULL),
         created_at;
 
     CREATE UNIQUE INDEX idx_{TEMP_TWEETS}_tweet
@@ -225,6 +243,10 @@ run_step(
 
         COUNT(DISTINCT user_id)
             AS n_users_core,
+
+        COUNT(*) FILTER (
+            WHERE conversation_id_imputed
+        ) AS n_tweets_imputed,
 
         BOOL_OR(
             tweet_id::TEXT
@@ -468,9 +490,20 @@ run_step(
         c.conversation_id,
 
         c.n_tweets_core,
+
+        -- observed tweets plus a root reconstructed from retweets
+        c.n_tweets_core
+            + CASE
+                WHEN c.observed_root_text IS NULL
+                 AND r.retweet_root_text IS NOT NULL
+                    THEN 1
+                ELSE 0
+              END
+            AS n_tweets_total,
         c.n_reply,
         c.n_quote,
         c.n_users_core,
+        c.n_tweets_imputed,
 
         c.has_root,
 

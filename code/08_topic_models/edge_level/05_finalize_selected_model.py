@@ -1,176 +1,199 @@
 #!/usr/bin/env python3
-"""Finalize the manually selected KMeans fit in a restart-safe way.
+"""Finalize every model in FINAL_MODELS ({K: fit_seed}): thread topics and edge topics.
 
-Works both after a clean step-04 run and after migration of existing results.
-It never refits KMeans.
+Never refits KMeans. For each model, in umap_kmeans/final_models/k{K}/:
 
-Accepted migrated fallbacks in final_model/:
-    kmeans_model.pkl
-    topics.npy
+Thread topics
+    kmeans_k{K}_seed{SEED}.pkl                   copy (hard link) of the selected fit
+    topics_unique_k{K}.npy                       topic of each distinct thread text (int16)
+    assigned_centroid_distance_unique_k{K}.npy   its distance to the centroid (UMAP space)
+    thread_topics_k{K}.npy                       topic of each topic thread (thread index order)
+    thread_distance_k{K}.npy                     same distance, per thread
 
-Canonical outputs:
-    kmeans_k{K}_seed{SEED}.pkl
-    topics_k{K}.npy
-    assigned_centroid_distance_k{K}.npy
-    topic_sizes_k{K}.csv
-    final_model_metadata.json
+Edge topics (edge index order, see edge_keys.npy)
+    edge_topic_weighted_k{K}.npy      majority thread topic, each thread weighted by the
+                                      edge's interaction tweets in it
+    edge_dominance_weighted_k{K}.npy  share of that topic in the edge's weight (0-1)
+    edge_topic_unweighted_k{K}.npy    majority thread topic, one vote per thread
+    edge_dominance_unweighted_k{K}.npy  share of the edge's threads in that topic (0-1)
+    Ties: smaller mean centroid distance of the topic's threads, then lower topic number.
+
+Shared, written once (shared/):
+    edge_n_topic_threads.npy   topic threads of each edge
+    edge_aggregated.npy        True if the edge has more than one topic thread, i.e. its
+                               edge topic comes from a vote, not from a single thread
+
+Summary
+    topic_sizes_k{K}.csv       threads, distinct texts, weight and edges per topic
+    final_model_metadata.json  written last; marks the model as complete
+
+Centroid distance is not a probability that a topic is correct.
 """
+
 import json
 import os
 import shutil
-from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
 
-from pipeline_config import *
+from pipeline_config import SHARED_DIR, KMEANS_DIR, ASSIGN_CHUNK_SIZE, DUPLICATE_WEIGHTING
+from topic_utils import (
+    duplicate_weights, edge_topic_vote, final_models, load_index, log, model_dir,
+    save_npy_atomic,
+)
 
-X_PATH = SHARED_DIR / "umap_5d.npy"
+X_PATH = SHARED_DIR / "umap_5d_unique.npy"
 SEL_DIR = KMEANS_DIR / "k_selection"
-FINAL = KMEANS_DIR / "final_model"
-FINAL.mkdir(parents=True, exist_ok=True)
+EDGE_N_TOPIC_THREADS_PATH = SHARED_DIR / "edge_n_topic_threads.npy"
+EDGE_AGGREGATED_PATH = SHARED_DIR / "edge_aggregated.npy"
 
 
-def link_or_copy(src: Path, dst: Path):
+def link_or_copy(src, dst):
     if dst.exists():
-        return
+        dst.unlink()
     try:
         os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
 
 
-def find_model(k, seed):
-    candidates = [
-        SEL_DIR / f"kmeans_k{k}_seed{seed}.pkl",
-        SEL_DIR / "models" / f"kmeans_k{k}_seed{seed}.pkl",
-        FINAL / f"kmeans_k{k}_seed{seed}.pkl",
-        FINAL / "kmeans_model.pkl",
-    ]
-    for p in candidates:
-        if p.exists():
-            return p
-    raise FileNotFoundError(
-        "Final KMeans model not found. Checked:\n" +
-        "\n".join(f"  {p}" for p in candidates)
-    )
+def edge_flags(idx):
+    """Topic threads per edge and the aggregation flag (independent of K)."""
+    n_topic_threads = np.bincount(np.asarray(idx["link_edge"]), minlength=idx["m"])
+    save_npy_atomic(EDGE_N_TOPIC_THREADS_PATH, n_topic_threads.astype(np.int32))
+    save_npy_atomic(EDGE_AGGREGATED_PATH, n_topic_threads > 1)
+    log(f"{idx['m']:,} edges with a topic thread; {(n_topic_threads > 1).sum():,} "
+        f"({(n_topic_threads > 1).mean():.1%}) get their edge topic by vote")
+
+
+def finalize(k, seed, idx, x, weights):
+    out = model_dir(k)
+    meta_path = out / "final_model_metadata.json"
+    index_created = idx["meta"]["created"]
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text())
+        if meta.get("fit_seed") == seed and meta.get("index_created") == index_created:
+            log(f"K={k}: already finalized with seed {seed}; skipping.")
+            return
+        meta_path.unlink()   # different seed or data: rebuild below
+
+    src = SEL_DIR / f"kmeans_k{k}_seed{seed}.pkl"
+    if not src.exists():
+        raise FileNotFoundError(f"{src} not found: K={k}, seed={seed} was not fitted in stage 04.")
+    model = joblib.load(src)
+    if len(model.cluster_centers_) != k:
+        raise RuntimeError(f"{src} has {len(model.cluster_centers_)} centers, expected {k}.")
+    model_out = out / f"kmeans_k{k}_seed{seed}.pkl"
+    link_or_copy(src, model_out)
+
+    # -------------------------------------------------------------------------
+    # Thread topics: assign distinct texts, then expand to threads
+    # -------------------------------------------------------------------------
+    u = idx["u"]
+    centers = np.asarray(model.cluster_centers_, dtype=np.float32)
+    topics_unique = np.empty(u, dtype=np.int16)
+    dist_unique = np.empty(u, dtype=np.float32)
+    for start in range(0, u, ASSIGN_CHUNK_SIZE):
+        end = min(start + ASSIGN_CHUNK_SIZE, u)
+        chunk = x[start:end]
+        lab = model.predict(chunk)
+        delta = chunk - centers[lab]
+        topics_unique[start:end] = lab
+        dist_unique[start:end] = np.sqrt(np.einsum("ij,ij->i", delta, delta))
+
+    doc_to_unique = np.asarray(idx["doc_to_unique"])
+    thread_topics = topics_unique[doc_to_unique]
+    thread_dist = dist_unique[doc_to_unique]
+    log(f"K={k}: assigned {u:,} distinct texts -> {idx['n']:,} threads")
+
+    # -------------------------------------------------------------------------
+    # Edge topics: vote of the edge's thread topics, weighted and unweighted
+    # -------------------------------------------------------------------------
+    link_edge = np.asarray(idx["link_edge"])
+    link_thread = np.asarray(idx["link_thread"])
+    link_topic = thread_topics[link_thread]
+    link_dist = thread_dist[link_thread]
+    m = idx["m"]
+    edge_topic_w, edge_dom_w = edge_topic_vote(
+        link_edge, link_topic, np.asarray(idx["link_weight"]), link_dist, m, k)
+    edge_topic_u, edge_dom_u = edge_topic_vote(
+        link_edge, link_topic, np.ones(len(link_edge)), link_dist, m, k)
+    agree = float((edge_topic_w == edge_topic_u).mean())
+    log(f"K={k}: edge topics for {m:,} edges; weighted and unweighted agree for {agree:.1%}")
+
+    arrays = {
+        f"topics_unique_k{k}.npy": topics_unique,
+        f"assigned_centroid_distance_unique_k{k}.npy": dist_unique,
+        f"thread_topics_k{k}.npy": thread_topics,
+        f"thread_distance_k{k}.npy": thread_dist,
+        f"edge_topic_weighted_k{k}.npy": edge_topic_w,
+        f"edge_dominance_weighted_k{k}.npy": edge_dom_w,
+        f"edge_topic_unweighted_k{k}.npy": edge_topic_u,
+        f"edge_dominance_unweighted_k{k}.npy": edge_dom_u,
+    }
+    for name, array in arrays.items():
+        save_npy_atomic(out / name, array)
+
+    # -------------------------------------------------------------------------
+    # Topic sizes
+    # -------------------------------------------------------------------------
+    n_threads = np.bincount(thread_topics, minlength=k)
+    n_unique = np.bincount(topics_unique, minlength=k)
+    weight = np.bincount(topics_unique, weights=weights, minlength=k)
+    dist_sum = np.bincount(topics_unique, weights=dist_unique.astype(np.float64), minlength=k)
+    edges_w = np.bincount(edge_topic_w, minlength=k)
+    edges_u = np.bincount(edge_topic_u, minlength=k)
+    if (n_unique == 0).any():
+        log(f"WARNING K={k}: empty topics {np.flatnonzero(n_unique == 0).tolist()}")
+    pd.DataFrame({
+        "topic": np.arange(k),
+        "n_threads": n_threads,
+        "share_threads": n_threads / idx["n"],
+        "n_unique_texts": n_unique,
+        "weight": weight,
+        "share_weight": weight / weights.sum(),
+        "mean_assigned_distance_unique": np.divide(dist_sum, n_unique, out=np.full(k, np.nan),
+                                                   where=n_unique > 0),
+        "n_edges_weighted": edges_w,
+        "share_edges_weighted": edges_w / m,
+        "mean_dominance_weighted": np.divide(
+            np.bincount(edge_topic_w, weights=edge_dom_w, minlength=k), edges_w,
+            out=np.full(k, np.nan), where=edges_w > 0),
+        "n_edges_unweighted": edges_u,
+        "share_edges_unweighted": edges_u / m,
+    }).to_csv(out / f"topic_sizes_k{k}.csv", index=False)
+
+    meta_path.write_text(json.dumps({
+        "selection_mode": "manual (FINAL_MODELS)",
+        "k": k,
+        "fit_seed": seed,
+        "n_threads": idx["n"],
+        "n_unique_texts": u,
+        "n_edges": m,
+        "edge_topic_agreement_weighted_unweighted": agree,
+        "duplicate_weighting": DUPLICATE_WEIGHTING,
+        "edge_topic_rule": "majority of thread topics; weighted = interaction tweets per "
+                           "thread, unweighted = one vote per thread; ties: smaller mean "
+                           "centroid distance, then lower topic number",
+        "index_created": index_created,
+        "model_path": str(model_out),
+        "source_fit_path": str(src),
+    }, indent=2), encoding="utf-8")
+    log(f"K={k}: DONE (seed {seed})")
 
 
 def main():
-    k = int(FINAL_K)
-    seed = int(FINAL_FIT_SEED)
-    x = np.load(X_PATH, mmap_mode="r")
-    n = len(x)
-
-    src_model = find_model(k, seed)
-    model = joblib.load(src_model)
-    if len(model.cluster_centers_) != k:
-        raise RuntimeError(
-            f"Model has {len(model.cluster_centers_)} centers, expected K={k}."
-        )
-
-    model_out = FINAL / f"kmeans_k{k}_seed{seed}.pkl"
-    link_or_copy(src_model, model_out)
-
-    labels_path = FINAL / f"topics_k{k}.npy"
-    migrated_labels = FINAL / "topics.npy"
-
-    # Existing or migrated labels are accepted only after checking every row
-    # against the selected fitted model and the current UMAP coordinates.
-    candidate = labels_path if labels_path.exists() else (migrated_labels if migrated_labels.exists() else None)
-    if candidate is not None:
-        existing = np.load(candidate, mmap_mode="r")
-        if existing.ndim != 1 or len(existing) != n:
-            raise RuntimeError(f"Existing labels do not align with umap_5d.npy: {candidate}")
-        for start in range(0, n, ASSIGN_CHUNK_SIZE):
-            end = min(start + ASSIGN_CHUNK_SIZE, n)
-            predicted = model.predict(np.asarray(x[start:end], dtype=np.float32))
-            if not np.array_equal(existing[start:end], predicted):
-                raise RuntimeError(f"Existing labels disagree with selected model at rows {start:,}:{end:,}: {candidate}")
-        if candidate == migrated_labels:
-            link_or_copy(migrated_labels, labels_path)
-
-    if not labels_path.exists():
-        labels_tmp = labels_path.with_suffix(".npy.tmp")
-        labels = np.lib.format.open_memmap(
-            labels_tmp, mode="w+", dtype=np.int16, shape=(n,)
-        )
-        for start in range(0, n, ASSIGN_CHUNK_SIZE):
-            end = min(start + ASSIGN_CHUNK_SIZE, n)
-            labels[start:end] = model.predict(
-                np.asarray(x[start:end], dtype=np.float32)
-            ).astype(np.int16)
-            print(f"labels: {end:,}/{n:,}", flush=True)
-        labels.flush()
-        del labels
-        os.replace(labels_tmp, labels_path)
-
-    labels = np.load(labels_path, mmap_mode="r")
-    if labels.ndim != 1 or len(labels) != n:
-        raise RuntimeError("Final labels do not align with umap_5d.npy.")
-    if int(labels.min()) < 0 or int(labels.max()) >= k:
-        raise RuntimeError("Final labels contain values outside 0..K-1.")
-
-    dist_path = FINAL / f"assigned_centroid_distance_k{k}.npy"
-    sizes_path = FINAL / f"topic_sizes_k{k}.csv"
-
-    # Recompute distances into a temporary file, then replace atomically.
-    # Reuse only when a previous completed final-model metadata file exists.
-    if not dist_path.exists() or not (FINAL / "final_model_metadata.json").exists():
-        dist_tmp = dist_path.with_suffix(".npy.tmp")
-        dist = np.lib.format.open_memmap(
-            dist_tmp, mode="w+", dtype=np.float32, shape=(n,)
-        )
-        centers = np.asarray(model.cluster_centers_, dtype=np.float32)
-        for start in range(0, n, ASSIGN_CHUNK_SIZE):
-            end = min(start + ASSIGN_CHUNK_SIZE, n)
-            chunk = np.asarray(x[start:end], dtype=np.float32)
-            lab = np.asarray(labels[start:end], dtype=np.intp)
-            delta = chunk - centers[lab]
-            dist[start:end] = np.sqrt(
-                np.einsum("ij,ij->i", delta, delta)
-            ).astype(np.float32)
-            print(f"distances: {end:,}/{n:,}", flush=True)
-        dist.flush()
-        del dist
-        os.replace(dist_tmp, dist_path)
-
-    distances = np.load(dist_path, mmap_mode="r")
-    if distances.ndim != 1 or len(distances) != n:
-        raise RuntimeError("Distance array does not align with final labels.")
-
-    counts = np.bincount(np.asarray(labels), minlength=k)
-    sums = np.bincount(
-        np.asarray(labels),
-        weights=np.asarray(distances, dtype=np.float64),
-        minlength=k,
-    )
-    means = np.divide(
-        sums, counts, out=np.full(k, np.nan), where=counts > 0
-    )
-    pd.DataFrame({
-        "topic": np.arange(k),
-        "n_documents": counts,
-        "share": counts / n,
-        "mean_assigned_distance": means,
-    }).to_csv(sizes_path, index=False)
-
-    meta = {
-        "selection_mode": "manual",
-        "selected_k": k,
-        "selected_fit_seed": seed,
-        "n_documents": n,
-        "labels_path": str(labels_path),
-        "distances_path": str(dist_path),
-        "model_path": str(model_out),
-        "source_fit_path": str(src_model),
-        "restart_safe": True,
-    }
-    (FINAL / "final_model_metadata.json").write_text(
-        json.dumps(meta, indent=2), encoding="utf-8"
-    )
-    print(f"DONE: FINAL K={k}, seed={seed}")
+    idx = load_index()
+    x = np.asarray(np.load(X_PATH, mmap_mode="r"), dtype=np.float32)
+    if len(x) != idx["u"]:
+        raise RuntimeError(f"umap_5d_unique.npy has {len(x):,} rows; expected {idx['u']:,}.")
+    weights = duplicate_weights(idx["unique_counts"])
+    edge_flags(idx)
+    for k, seed in final_models():
+        finalize(k, seed, idx, x, weights)
+    log("DONE")
 
 
 if __name__ == "__main__":

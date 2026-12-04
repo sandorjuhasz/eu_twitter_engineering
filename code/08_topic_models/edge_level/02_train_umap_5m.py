@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""
-Train UMAP on a deterministic 5,000,000-row sample of the existing full-corpus
-384-dimensional embeddings.
+"""Train UMAP on a deterministic sample of up to 5,000,000 distinct thread-text embeddings.
 
-This script does NOT regenerate embeddings and does NOT transform the full
-31.4M corpus. It only trains UMAP and saves:
-- the deterministic 5M sample indices;
-- the fitted UMAP model;
-- the 5M training coordinates;
-- training metadata.
+The sample is drawn uniformly from distinct thread texts (not from threads), so a
+text shared by many threads counts once when UMAP learns the manifold.
 
-The full-corpus UMAP transform will be handled by a separate restartable script.
+Saves under shared/:
+- umap_train_indices.npy      distinct-text ids of the training sample (sorted)
+- umap_model_train.pkl        fitted UMAP model
+- umap_train_coordinates.npy  training coordinates
+- umap_train_metadata.json
+
+The transform of all distinct texts is done by 03_transform_full_corpus_umap.py.
 """
 
 import gc
@@ -18,29 +18,22 @@ import json
 import pickle
 import shutil
 import time
-from pathlib import Path
 
 import numpy as np
-from umap import UMAP
 
-from pipeline_config import SHARED_DIR, UMAP_TRAIN_SIZE, UMAP_RANDOM_STATE, UMAP_N_NEIGHBORS, UMAP_N_COMPONENTS, UMAP_MIN_DIST, UMAP_METRIC
+from pipeline_config import (
+    SHARED_DIR, EMBEDDING_DIM, UMAP_TRAIN_SIZE, UMAP_RANDOM_STATE, UMAP_N_NEIGHBORS,
+    UMAP_N_COMPONENTS, UMAP_MIN_DIST, UMAP_METRIC,
+)
+from topic_utils import log
 
-OUTPUT_DIR = SHARED_DIR
+EMBEDDINGS_PATH = SHARED_DIR / "embeddings_unique_384d.npy"
+EMBEDDING_METADATA_PATH = SHARED_DIR / "embedding_metadata.json"
 
-EMBEDDINGS_PATH = OUTPUT_DIR / "embeddings_384d.npy"
-COUNT_PATH = OUTPUT_DIR / "n_documents.txt"
-
-TRAIN_SIZE = UMAP_TRAIN_SIZE
-RANDOM_STATE = UMAP_RANDOM_STATE
-N_NEIGHBORS = UMAP_N_NEIGHBORS
-N_COMPONENTS = UMAP_N_COMPONENTS
-MIN_DIST = UMAP_MIN_DIST
-METRIC = UMAP_METRIC
-
-SAMPLE_INDICES_PATH = OUTPUT_DIR / "umap_train_5m_indices.npy"
-MODEL_PATH = OUTPUT_DIR / "umap_model_train_5m.pkl"
-TRAIN_COORDS_PATH = OUTPUT_DIR / "umap_train_5m_coordinates.npy"
-METADATA_PATH = OUTPUT_DIR / "umap_train_5m_metadata.json"
+SAMPLE_INDICES_PATH = SHARED_DIR / "umap_train_indices.npy"
+MODEL_PATH = SHARED_DIR / "umap_model_train.pkl"
+TRAIN_COORDS_PATH = SHARED_DIR / "umap_train_coordinates.npy"
+METADATA_PATH = SHARED_DIR / "umap_train_metadata.json"
 
 
 def gib(n_bytes):
@@ -49,7 +42,7 @@ def gib(n_bytes):
 
 def available_ram_bytes():
     try:
-        with open("/proc/meminfo", "r") as f:
+        with open("/proc/meminfo") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
                     return int(line.split()[1]) * 1024
@@ -59,174 +52,92 @@ def available_ram_bytes():
 
 
 def resource_status(label):
-    disk = shutil.disk_usage(OUTPUT_DIR)
+    disk = shutil.disk_usage(SHARED_DIR)
     ram = available_ram_bytes()
     ram_text = f"{gib(ram):.1f} GiB" if ram is not None else "unknown"
-    print(
-        f"[{label}] available RAM={ram_text}; "
-        f"disk free={gib(disk.free):.1f} GiB / total={gib(disk.total):.1f} GiB",
-        flush=True,
-    )
+    log(f"[{label}] available RAM={ram_text}; disk free={gib(disk.free):.1f} GiB")
 
 
 def load_embeddings():
-    if not EMBEDDINGS_PATH.exists():
-        raise FileNotFoundError(f"Missing embedding cache: {EMBEDDINGS_PATH}")
-
+    if not EMBEDDING_METADATA_PATH.exists():
+        raise FileNotFoundError("Embeddings are not complete: run 01_generate_embeddings.py.")
     embeddings = np.load(EMBEDDINGS_PATH, mmap_mode="r")
-
-    if embeddings.ndim != 2 or embeddings.shape[1] != 384:
-        raise RuntimeError(
-            f"Unexpected embedding shape {embeddings.shape}; expected (N, 384)."
-        )
-
-    if COUNT_PATH.exists():
-        expected_n = int(COUNT_PATH.read_text().strip())
-        if embeddings.shape[0] != expected_n:
-            raise RuntimeError(
-                f"Embedding rows={embeddings.shape[0]:,}, "
-                f"n_documents.txt={expected_n:,}."
-            )
-
-    return embeddings
+    meta = json.loads(EMBEDDING_METADATA_PATH.read_text())
+    if embeddings.shape != (int(meta["n_unique_texts"]), EMBEDDING_DIM):
+        raise RuntimeError(f"Unexpected embedding shape {embeddings.shape}.")
+    return embeddings, meta
 
 
-def get_sample_indices(n_docs):
-    sample_size = min(TRAIN_SIZE, n_docs)
-
+def get_sample_indices(n_unique):
+    sample_size = min(UMAP_TRAIN_SIZE, n_unique)
     if SAMPLE_INDICES_PATH.exists():
         indices = np.load(SAMPLE_INDICES_PATH)
-        if len(indices) != sample_size:
-            raise RuntimeError(
-                f"Cached sample has {len(indices):,} rows; expected {sample_size:,}."
-            )
-        print(f"Using cached sample indices: {SAMPLE_INDICES_PATH}", flush=True)
+        if len(indices) != sample_size or indices.max() >= n_unique:
+            raise RuntimeError("Cached UMAP sample does not match the current embeddings.")
+        log(f"Using cached sample indices: {SAMPLE_INDICES_PATH}")
         return indices
 
-    print(
-        f"Drawing deterministic sample: {sample_size:,} / {n_docs:,}",
-        flush=True,
-    )
-
-    rng = np.random.default_rng(RANDOM_STATE)
-    indices = rng.choice(n_docs, size=sample_size, replace=False)
-
-    # Sorting preserves the sampled set and makes memmap access more sequential.
-    indices.sort()
+    log(f"Drawing deterministic sample: {sample_size:,} / {n_unique:,} distinct texts")
+    rng = np.random.default_rng(UMAP_RANDOM_STATE)
+    indices = np.sort(rng.choice(n_unique, size=sample_size, replace=False))
     np.save(SAMPLE_INDICES_PATH, indices)
-
-    print(f"Saved sample indices: {SAMPLE_INDICES_PATH}", flush=True)
     return indices
 
 
-def materialize_sample(embeddings, indices):
-    raw_bytes = len(indices) * embeddings.shape[1] * np.dtype(np.float32).itemsize
-    print(
-        f"Materializing training sample in RAM: ~{gib(raw_bytes):.1f} GiB raw float32",
-        flush=True,
-    )
+def main():
+    resource_status("START")
+    embeddings, emb_meta = load_embeddings()
+    n_unique = embeddings.shape[0]
 
-    start = time.time()
-    sample = np.asarray(embeddings[indices], dtype=np.float32)
-
-    print(
-        f"Sample ready in {(time.time() - start) / 60:.2f} min; "
-        f"shape={sample.shape}",
-        flush=True,
-    )
-    resource_status("SAMPLE READY")
-    return sample
-
-
-def fit_umap(sample, n_docs):
-    if MODEL_PATH.exists() and TRAIN_COORDS_PATH.exists():
-        coords = np.load(TRAIN_COORDS_PATH, mmap_mode="r")
-        expected_shape = (len(sample), N_COMPONENTS)
-        if coords.shape == expected_shape:
-            print("UMAP model and 5M coordinates already exist; skipping fit.", flush=True)
+    if MODEL_PATH.exists() and TRAIN_COORDS_PATH.exists() and METADATA_PATH.exists():
+        meta = json.loads(METADATA_PATH.read_text())
+        if meta.get("index_created") == emb_meta["index_created"]:
+            log("UMAP model and training coordinates already exist; skipping fit.")
             return
-        raise RuntimeError(
-            f"Unexpected cached training-coordinate shape: {coords.shape}"
-        )
+        raise RuntimeError("UMAP outputs belong to an older index; remove them first.")
 
+    indices = get_sample_indices(n_unique)
+    log(f"Materializing training sample: ~{gib(len(indices) * EMBEDDING_DIM * 4):.1f} GiB")
+    sample = np.asarray(embeddings[indices], dtype=np.float32)
+    resource_status("SAMPLE READY")
+
+    from umap import UMAP
     reducer = UMAP(
-        n_neighbors=N_NEIGHBORS,
-        n_components=N_COMPONENTS,
-        min_dist=MIN_DIST,
-        metric=METRIC,
-        random_state=RANDOM_STATE,
+        n_neighbors=UMAP_N_NEIGHBORS,
+        n_components=UMAP_N_COMPONENTS,
+        min_dist=UMAP_MIN_DIST,
+        metric=UMAP_METRIC,
+        random_state=UMAP_RANDOM_STATE,
         low_memory=True,
         verbose=True,
     )
-
-    print("\n" + "=" * 88, flush=True)
-    print("FITTING UMAP ON 5,000,000 EMBEDDINGS", flush=True)
-    print("=" * 88, flush=True)
-    resource_status("UMAP FIT START")
-
-    start = time.time()
+    log(f"FITTING UMAP ON {len(sample):,} DISTINCT-TEXT EMBEDDINGS")
+    started = time.time()
     reduced = reducer.fit_transform(sample).astype(np.float32, copy=False)
-    fit_minutes = (time.time() - start) / 60
-
-    print(f"UMAP fit completed in {fit_minutes:.2f} min.", flush=True)
+    fit_minutes = (time.time() - started) / 60
+    log(f"UMAP fit completed in {fit_minutes:.2f} min.")
     resource_status("UMAP FIT END")
 
     np.save(TRAIN_COORDS_PATH, reduced)
-
     with open(MODEL_PATH, "wb") as f:
         pickle.dump(reducer, f, protocol=pickle.HIGHEST_PROTOCOL)
-
-    metadata = {
-        "full_n_documents": int(n_docs),
-        "training_n_documents": int(len(sample)),
-        "embedding_path": str(EMBEDDINGS_PATH),
-        "sample_indices_path": str(SAMPLE_INDICES_PATH),
-        "model_path": str(MODEL_PATH),
-        "training_coordinates_path": str(TRAIN_COORDS_PATH),
-        "random_state": RANDOM_STATE,
-        "n_neighbors": N_NEIGHBORS,
-        "n_components": N_COMPONENTS,
-        "min_dist": MIN_DIST,
-        "metric": METRIC,
+    METADATA_PATH.write_text(json.dumps({
+        "n_unique_texts": int(n_unique),
+        "training_n": int(len(sample)),
+        "index_created": emb_meta["index_created"],
+        "random_state": UMAP_RANDOM_STATE,
+        "n_neighbors": UMAP_N_NEIGHBORS,
+        "n_components": UMAP_N_COMPONENTS,
+        "min_dist": UMAP_MIN_DIST,
+        "metric": UMAP_METRIC,
         "low_memory": True,
         "fit_minutes": fit_minutes,
-    }
-    METADATA_PATH.write_text(json.dumps(metadata, indent=2))
+    }, indent=2))
+    log(f"Saved UMAP model, training coordinates and metadata under {SHARED_DIR}")
 
-    print(f"Saved UMAP model: {MODEL_PATH}", flush=True)
-    print(f"Saved training coordinates: {TRAIN_COORDS_PATH}", flush=True)
-    print(f"Saved metadata: {METADATA_PATH}", flush=True)
-
-    del reduced
-    del reducer
+    del reduced, reducer, sample
     gc.collect()
-
-
-def main():
-    print("=" * 88, flush=True)
-    print("UMAP TRAINING ON 5M EMBEDDING SAMPLE", flush=True)
-    print("=" * 88, flush=True)
-    print(f"Embeddings: {EMBEDDINGS_PATH}", flush=True)
-    print(f"Output: {OUTPUT_DIR}", flush=True)
-    resource_status("START")
-
-    embeddings = load_embeddings()
-    n_docs = embeddings.shape[0]
-
-    print(f"Full embedding matrix: {embeddings.shape}", flush=True)
-    print(f"Training sample size: {min(TRAIN_SIZE, n_docs):,}", flush=True)
-
-    indices = get_sample_indices(n_docs)
-    sample = materialize_sample(embeddings, indices)
-    fit_umap(sample, n_docs)
-
-    del sample
-    del indices
-    del embeddings
-    gc.collect()
-
-    resource_status("END")
-    print("\nDONE", flush=True)
+    log("DONE")
 
 
 if __name__ == "__main__":

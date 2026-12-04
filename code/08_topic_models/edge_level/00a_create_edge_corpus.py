@@ -1,236 +1,206 @@
-"""Build one text corpus per undirected London user pair.
-For each pair, collect the conversations in which they interacted and join
-corrected thread texts in chronological order. The result is stored in
-interaction_edge_thread_corpus_london in PostgreSQL.
+"""Build the edge-thread links and the edges for London.
+
+Inputs: interaction_table, tweet, and thread_table with the columns added by
+07_threads (n_tweets_total from 01; cleaned text, text counts and
+thread_text_category from 04_clean_thread_text.py).
+
+Outputs (both are DROPPED and recreated):
+
+1. LINK_TABLE (interaction_edge_thread_link_london): one row per edge-thread
+   link, i.e. per edge and thread in which the two users interacted, with the
+   number of interaction tweets (all, reply, mention only) in that thread.
+   Stage 01 reads it to build the edge index used for the edge topic.
+
+2. EDGE_TABLE (interaction_edge_london): one row per edge with interaction,
+   thread and text counts, n_topic_threads and edge_text_category: 'topic' if
+   the edge has at least one topic thread, otherwise link_only / mention_only /
+   no_text from the summed counts. Edge topics are computed in stage 05.
+
+Thread properties (text, counts, category) stay in thread_table. The modelling
+population is the topic threads of thread_table with at least one link.
+
+Every interaction tweet has a thread: 07_threads gives tweets without
+conversation_id their own id as conversation_id, and 00a applies the same rule.
+A thread is counted once per edge, however many interactions the edge had in
+it. Thread texts are full observed conversations, so they can contain tweets
+by other participants.
 """
 
-import json
 import time
-from datetime import datetime
 
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import URL
-
-from pipeline_config import CONNECTION_PATH, SOURCE_TABLE
-
-INTERACTION_TABLE = "interaction_table"
-TWEET_TABLE = "tweet"
-THREAD_TABLE = "thread_table"
-
-OUTPUT_TABLE = SOURCE_TABLE
-
-CITY = "london"
-
-with open(CONNECTION_PATH, encoding="utf-8") as f:
-    cfg = json.load(f)
-
-engine = create_engine(
-    URL.create(
-        drivername="postgresql+psycopg2",
-        username=cfg["user"],
-        password=cfg["password"],
-        host=cfg["host"],
-        port=cfg["port"],
-        database=cfg["database"],
-    ),
-    pool_pre_ping=True,
+from pipeline_config import (
+    CITY, INTERACTION_TABLE, TWEET_TABLE, THREAD_TABLE, LINK_TABLE,
+    EDGE_TABLE, THREAD_CATEGORY_COLUMN, EDGE_CATEGORY_COLUMN,
+    TOPIC_CATEGORY,
 )
+from topic_utils import connect, log
 
-def log(message):
-    print(
-        f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
-        f"{message}",
-        flush=True,
-    )
+# Columns of thread_table that this pipeline needs (07_threads/01 and 04)
+CLEAN_COLUMNS = ("thread_text_cleaned", "n_cleaned_words", "n_content_words",
+                 "n_mentions", "max_mention_run", "n_urls", "thread_text_category",
+                 "n_tweets_total")
 
-def run_step(step_name, sql):
+
+def run_step(conn, step_name, sql, params=None):
     log(f"START: {step_name}")
     started = time.time()
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+    conn.commit()
+    log(f"FINISHED: {step_name} ({(time.time() - started) / 60:.2f} minutes)")
 
-    with engine.begin() as connection:
-        connection.execute(text(sql))
 
-    log(
-        f"FINISHED: {step_name} "
-        f"({(time.time() - started) / 60:.2f} minutes)"
-    )
+def check_thread_cleaning(conn):
+    """Stop unless 04_clean_thread_text.py has processed every thread of CITY."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT column_name FROM information_schema.columns
+            WHERE table_name = %s AND column_name = ANY(%s)
+        """, (THREAD_TABLE, list(CLEAN_COLUMNS)))
+        present = {r[0] for r in cur.fetchall()}
+        missing = sorted(set(CLEAN_COLUMNS) - present)
+        if missing:
+            raise RuntimeError(f"{THREAD_TABLE} lacks {missing}: "
+                               "run 07_threads/04_clean_thread_text.py first.")
+        cur.execute(f"SELECT COUNT(*) FROM {THREAD_TABLE} "
+                    f"WHERE city = %s AND n_cleaned_words IS NULL", (CITY,))
+        pending = cur.fetchone()[0]
+    conn.commit()
+    if pending:
+        raise RuntimeError(f"{pending:,} {CITY} threads are not cleaned yet: "
+                           "let 07_threads/04_clean_thread_text.py finish first.")
+    log(f"Thread cleaning complete for {CITY}.")
 
-# Rebuild the edge corpus; the following cleaning step recreates cleaned-text columns.
 
-run_step(
-    "Create edge-level corrected thread corpus",
-    f"""
-    DROP TABLE IF EXISTS {OUTPUT_TABLE};
-    CREATE TABLE {OUTPUT_TABLE} AS
-    -- Identify the conversation associated with each London tweet.
-    WITH tweet_conversations AS (
-        SELECT DISTINCT ON (city, tweet_id)
-            city,
-            tweet_id,
-            conversation_id
-        FROM {TWEET_TABLE}
-        WHERE city = '{CITY}'
-          AND conversation_id IS NOT NULL
-        ORDER BY city, tweet_id, created_at
-    ),
-    -- Identify the conversations shared by each undirected user pair
-    edge_threads AS (
+def main():
+    conn = connect()
+    check_thread_cleaning(conn)
+
+    # -------------------------------------------------------------------------
+    # 1. Edge-thread links
+    # -------------------------------------------------------------------------
+    # interaction_type: 1 = reply only, 2 = mention only, 3 = reply and mention.
+    # Only threads present in thread_table are kept (they carry the text).
+    run_step(conn, "Create edge-thread link table", f"""
+        DROP TABLE IF EXISTS {LINK_TABLE};
+        CREATE TABLE {LINK_TABLE} AS
+        -- The thread (conversation) of each tweet of the city. Same rule as
+        -- 07_threads/01_create_conversation_table.py: a missing conversation_id
+        -- is replaced by the tweet's own id (a root joins its thread, any other
+        -- tweet becomes a single-tweet thread); a row with conversation_id wins.
+        WITH tweet_conversations AS (
+            SELECT DISTINCT ON (city, tweet_id)
+                city,
+                tweet_id,
+                COALESCE(conversation_id, tweet_id) AS conversation_id
+            FROM {TWEET_TABLE}
+            WHERE city = %(city)s
+            ORDER BY city, tweet_id, (conversation_id IS NULL), created_at
+        )
         SELECT
             e.city,
-            LEAST(e.user_id1_source, e.user_id2_interaction) AS user_id1,
+            LEAST(e.user_id1_source, e.user_id2_interaction)    AS user_id1,
             GREATEST(e.user_id1_source, e.user_id2_interaction) AS user_id2,
             t.conversation_id,
             COUNT(DISTINCT e.tweet_id)::BIGINT
-                AS n_interaction_tweets_in_thread
+                AS n_interaction_tweets,
+            COUNT(DISTINCT e.tweet_id) FILTER (WHERE e.interaction_type IN (1, 3))::BIGINT
+                AS n_reply_tweets,
+            COUNT(DISTINCT e.tweet_id) FILTER (WHERE e.interaction_type = 2)::BIGINT
+                AS n_mention_only_tweets
         FROM {INTERACTION_TABLE} AS e
         INNER JOIN tweet_conversations AS t
             ON e.city = t.city
            AND e.tweet_id = t.tweet_id
-        WHERE e.city = '{CITY}'
+        INNER JOIN {THREAD_TABLE} AS th
+            ON th.city = t.city
+           AND th.conversation_id = t.conversation_id
+        WHERE e.city = %(city)s
           AND e.user_id1_source <> e.user_id2_interaction
-        GROUP BY
-            e.city,
-            LEAST(e.user_id1_source, e.user_id2_interaction),
-            GREATEST(e.user_id1_source, e.user_id2_interaction),
-            t.conversation_id
-    )
-    -- Aggregate thread statistics and concatenate conversation texts chronologically.
-    SELECT
-        et.city,
-        et.user_id1,
-        et.user_id2,
-        SUM(et.n_interaction_tweets_in_thread)::BIGINT
-            AS n_interaction_tweets,
-        COUNT(*)::BIGINT
-            AS n_threads,
-        SUM(
-            th.n_tweets_core
-            + CASE
-                WHEN th.root_reconstructed THEN 1
-                ELSE 0
-              END
-        )::BIGINT
-            AS n_thread_tweets,
-        SUM(
-            CHAR_LENGTH(
-                COALESCE(th.corrected_thread_text, '')
-            )
-        )::BIGINT
-            AS n_text_characters,
-        SUM(
+        GROUP BY 1, 2, 3, 4;
+
+        CREATE UNIQUE INDEX idx_{LINK_TABLE}_edge_thread
+            ON {LINK_TABLE} (city, user_id1, user_id2, conversation_id);
+        CREATE INDEX idx_{LINK_TABLE}_thread
+            ON {LINK_TABLE} (city, conversation_id);
+        ANALYZE {LINK_TABLE};
+    """, {"city": CITY})
+
+    # -------------------------------------------------------------------------
+    # 2. Edges: summed counts, topic threads, text category
+    # -------------------------------------------------------------------------
+    run_step(conn, "Create edge table", f"""
+        DROP TABLE IF EXISTS {EDGE_TABLE};
+        CREATE TABLE {EDGE_TABLE} AS
+        SELECT
+            a.*,
             CASE
-                WHEN NULLIF(
-                    BTRIM(COALESCE(th.corrected_thread_text, '')),
-                    ''
-                ) IS NULL
-                    THEN 0
-                ELSE CARDINALITY(
-                    REGEXP_SPLIT_TO_ARRAY(
-                        BTRIM(th.corrected_thread_text),
-                        E'\\\\s+'
-                    )
-                )
-            END
-        )::BIGINT
-            AS n_text_words,
-        STRING_AGG(
-            th.corrected_thread_text,
-            E'\\n\\n'
-            ORDER BY th.first_created_at, th.conversation_id
-        )
-            AS edge_thread_text
-    FROM edge_threads AS et
-    INNER JOIN {THREAD_TABLE} AS th
-        ON et.city = th.city
-       AND et.conversation_id = th.conversation_id
-    GROUP BY
-        et.city,
-        et.user_id1,
-        et.user_id2;
-    CREATE UNIQUE INDEX idx_{OUTPUT_TABLE}_edge
-        ON {OUTPUT_TABLE} (
-            city,
-            user_id1,
-            user_id2
-        );
-    CREATE INDEX idx_{OUTPUT_TABLE}_n_threads
-        ON {OUTPUT_TABLE} (
-            n_threads
-        );
-    ANALYZE {OUTPUT_TABLE};
-    """,
-)
-
-with engine.connect() as connection:
-    stats = connection.execute(
-        text(
-            f"""
+                WHEN a.n_topic_threads > 0 THEN %(topic)s
+                WHEN a.n_urls > 0          THEN 'link_only'
+                WHEN a.n_mentions > 0      THEN 'mention_only'
+                ELSE 'no_text'
+            END AS {EDGE_CATEGORY_COLUMN}
+        FROM (
             SELECT
-                COUNT(*) AS n_edges,
-                AVG(n_threads) AS mean_threads,
-                PERCENTILE_CONT(0.5)
-                    WITHIN GROUP (ORDER BY n_threads)
-                    AS median_threads,
-                PERCENTILE_CONT(0.9)
-                    WITHIN GROUP (ORDER BY n_threads)
-                    AS p90_threads,
-                PERCENTILE_CONT(0.99)
-                    WITHIN GROUP (ORDER BY n_threads)
-                    AS p99_threads,
-                MAX(n_threads) AS max_threads,
-                AVG(n_thread_tweets) AS mean_thread_tweets,
-                PERCENTILE_CONT(0.5)
-                    WITHIN GROUP (ORDER BY n_thread_tweets)
-                    AS median_thread_tweets,
-                PERCENTILE_CONT(0.9)
-                    WITHIN GROUP (ORDER BY n_thread_tweets)
-                    AS p90_thread_tweets,
-                PERCENTILE_CONT(0.95)
-                    WITHIN GROUP (ORDER BY n_thread_tweets)
-                    AS p95_thread_tweets,
-                PERCENTILE_CONT(0.99)
-                    WITHIN GROUP (ORDER BY n_thread_tweets)
-                    AS p99_thread_tweets,
-                MAX(n_thread_tweets) AS max_thread_tweets,
-                AVG(n_text_characters) AS mean_text_characters,
-                PERCENTILE_CONT(0.5)
-                    WITHIN GROUP (ORDER BY n_text_characters)
-                    AS median_text_characters,
-                PERCENTILE_CONT(0.9)
-                    WITHIN GROUP (ORDER BY n_text_characters)
-                    AS p90_text_characters,
-                PERCENTILE_CONT(0.95)
-                    WITHIN GROUP (ORDER BY n_text_characters)
-                    AS p95_text_characters,
-                PERCENTILE_CONT(0.99)
-                    WITHIN GROUP (ORDER BY n_text_characters)
-                    AS p99_text_characters,
-                MAX(n_text_characters) AS max_text_characters,
-                AVG(n_text_words) AS mean_text_words,
-                PERCENTILE_CONT(0.5)
-                    WITHIN GROUP (ORDER BY n_text_words)
-                    AS median_text_words,
-                PERCENTILE_CONT(0.9)
-                    WITHIN GROUP (ORDER BY n_text_words)
-                    AS p90_text_words,
-                PERCENTILE_CONT(0.95)
-                    WITHIN GROUP (ORDER BY n_text_words)
-                    AS p95_text_words,
-                PERCENTILE_CONT(0.99)
-                    WITHIN GROUP (ORDER BY n_text_words)
-                    AS p99_text_words,
-                MAX(n_text_words) AS max_text_words
-            FROM {OUTPUT_TABLE};
-            """
-        )
-    ).mappings().one()
+                l.city,
+                l.user_id1,
+                l.user_id2,
+                SUM(l.n_interaction_tweets)::BIGINT  AS n_interaction_tweets,
+                SUM(l.n_reply_tweets)::BIGINT        AS n_reply_tweets,
+                SUM(l.n_mention_only_tweets)::BIGINT AS n_mention_only_tweets,
+                COUNT(*)::BIGINT                     AS n_threads,
+                COUNT(*) FILTER (WHERE th.{THREAD_CATEGORY_COLUMN} = %(topic)s)::BIGINT
+                                                     AS n_topic_threads,
+                SUM(th.n_tweets_total)::BIGINT       AS n_thread_tweets,
+                SUM(th.n_content_words)::BIGINT      AS n_content_words,
+                SUM(th.n_mentions)::BIGINT           AS n_mentions,
+                MAX(th.max_mention_run)              AS max_mention_run,
+                SUM(th.n_urls)::BIGINT               AS n_urls
+            FROM {LINK_TABLE} AS l
+            INNER JOIN {THREAD_TABLE} AS th
+                ON th.city = l.city
+               AND th.conversation_id = l.conversation_id
+            GROUP BY l.city, l.user_id1, l.user_id2
+        ) AS a;
 
-log("OUTPUT SUMMARY")
+        CREATE UNIQUE INDEX idx_{EDGE_TABLE}_edge
+            ON {EDGE_TABLE} (city, user_id1, user_id2);
+        CREATE INDEX idx_{EDGE_TABLE}_category
+            ON {EDGE_TABLE} ({EDGE_CATEGORY_COLUMN});
+        ANALYZE {EDGE_TABLE};
+    """, {"topic": TOPIC_CATEGORY})
 
-for name, value in stats.items():
-    if isinstance(value, int):
-        log(f"{name}: {value:,}")
-    else:
-        log(f"{name}: {value}")
+    # -------------------------------------------------------------------------
+    # 3. Output summary
+    # -------------------------------------------------------------------------
+    with conn.cursor() as cur:
+        threads = (f"(SELECT th.{THREAD_CATEGORY_COLUMN} FROM {THREAD_TABLE} th "
+                   f"WHERE th.city = '{CITY}' AND EXISTS (SELECT 1 FROM {LINK_TABLE} l "
+                   f"WHERE l.city = th.city AND l.conversation_id = th.conversation_id)) AS x")
+        for source, column, unit in [(threads, THREAD_CATEGORY_COLUMN, "threads linked to an edge"),
+                                     (EDGE_TABLE, EDGE_CATEGORY_COLUMN, "edges")]:
+            cur.execute(f"""
+                SELECT {column}, COUNT(*),
+                       ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2)
+                FROM {source} GROUP BY 1 ORDER BY 2 DESC
+            """)
+            log(f"OUTPUT SUMMARY: {unit} by text category")
+            for category, count, pct in cur.fetchall():
+                log(f"  {category:13s} {count:>12,} {unit} ({pct}%)")
 
-log(f"Finished. Final table: {OUTPUT_TABLE}")
+        cur.execute(f"""
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE n_topic_threads > 1),
+                   SUM(n_topic_threads)
+            FROM {EDGE_TABLE} WHERE {EDGE_CATEGORY_COLUMN} = %s
+        """, (TOPIC_CATEGORY,))
+        n_topic_edges, n_aggregated, n_links = cur.fetchone()
+        log(f"  topic edges: {n_topic_edges:,}; with more than one topic thread "
+            f"(edge topic by vote): {n_aggregated:,}; topic edge-thread links: {n_links:,}")
+    conn.commit()
+    conn.close()
+    log(f"Finished. Tables: {LINK_TABLE}, {EDGE_TABLE}")
+
+
+if __name__ == "__main__":
+    main()

@@ -9,7 +9,10 @@ This pipeline reconstructs observed Twitter conversations across all cities in t
 | 1 | `01_create_conversation_table.py` | Reconstructs conversations and creates the shared `thread_table`. |
 | 2 | `02_calculate_thread_stats.py` | Exports conversation-level diagnostics by city. |
 | 3 | `03_thread_descriptives.ipynb` | Visualizes and compares the exported statistics; executed and saved automatically. |
-| Runner | `run_thread_pipeline.sh` | Executes steps 1–3 sequentially and saves a timestamped log. |
+| 4 | `04_clean_thread_text.py` | Adds cleaned conversation text and mention/URL counts as new columns of `thread_table` (all cities). |
+| Runner | `run_thread_pipeline.sh` | Executes the steps selected by its `RUN_*` switches (reconstruction, cleaning, statistics, notebook) and saves a timestamped log. |
+
+In `run_thread_pipeline.sh`, choose steps with `RUN_RECONSTRUCTION`, `RUN_CLEANING`, `RUN_STATS` and `RUN_NOTEBOOK` (1 = run). Cleaning runs after reconstruction and before the statistics.
 
 Run from `src/threads/`:
 
@@ -29,7 +32,40 @@ bash run_thread_pipeline.sh
 
 The input is the PostgreSQL `tweet` table, deduplicated by `(city, tweet_id)`. Original tweets, replies and quotes contribute to the observed conversation text in chronological order. Retweets are excluded from this text but may help reconstruct missing root text.
 
-The resulting `thread_table` contains observed tweet and user counts, conversation duration, root-observation and reconstruction indicators, `core_thread_text` and `corrected_thread_text`.
+**Missing `conversation_id`.** A tweet without `conversation_id` gets its own `tweet_id` as `conversation_id` (retweets excepted); `n_tweets_imputed` counts these tweets per conversation. Because a conversation's id is the `tweet_id` of its root, a root tweet with a missing `conversation_id` joins the conversation of its replies, and any other such tweet becomes a single-tweet conversation. When a tweet has several rows, a row with an observed `conversation_id` is preferred. This rule changes the counts of the empirical summary below until the pipeline is rerun.
+
+The resulting `thread_table` contains observed tweet and user counts (`n_tweets_core`; `n_tweets_total` also counts a root reconstructed from retweets; `n_tweets_imputed`, see below), conversation duration, root-observation and reconstruction indicators, `core_thread_text` and `corrected_thread_text`.
+
+## Cleaned thread text (`04_clean_thread_text.py`)
+
+The script adds seven columns to the existing `thread_table` and fills them for the cities listed in `CITIES` (London, Amsterdam, Portland). Existing columns are not modified.
+
+| Column | Type | Content |
+|---|---|---|
+| `thread_text_cleaned` | TEXT | Cleaned `corrected_thread_text` (rules below); NULL if there is no text |
+| `n_cleaned_words` | INTEGER | Whitespace tokens in `thread_text_cleaned` (0 if no text) |
+| `n_content_words` | INTEGER | Tokens with content beyond the `@USER` / `URL` placeholders and punctuation; emoji count as content |
+| `n_mentions` | INTEGER | Number of user mentions in the thread text |
+| `max_mention_run` | INTEGER | Longest run of consecutive mentions |
+| `n_urls` | INTEGER | Number of URLs in the thread text |
+| `thread_text_category` | TEXT | `topic` (at least one content word), `link_only` (no content words, a URL), `mention_only` (no content words, no URL, a mention), `no_text` |
+
+**Cleaning rules:**
+
+1. Repair malformed HTML entities, then HTML-unescape.
+2. URLs → `URL`.
+3. `@handle` → `@USER`.
+4. A run of consecutive mentions of any length is replaced by a single `@USER`. Long reply-prefix chains (up to 120 of the 128 embedding tokens in the old corpus) therefore no longer crowd out the text. The exact counts are kept in `n_mentions` and `max_mention_run`, so mass-mentioning remains identifiable from these columns.
+5. `#tag` → `tag`.
+6. Normalise whitespace.
+
+**Text category.** `thread_text_category` is set from the counts: `topic` if the thread has at least one content word (`MIN_CONTENT_WORDS` in the script), otherwise `link_only` (a URL), `mention_only` (a mention) or `no_text`. Only topic threads enter the topic model (08_topic_models); form-only threads are categorised by rule. Short reactions such as `@USER haha` or `@USER 😂` have content words and remain in the topic model. Tokens consisting only of punctuation (`!!!`) do not count as content.
+
+**Execution.** The script works in pages of 50,000 conversations per city: it cleans the text in Python, loads each page into a temporary staging table with `COPY`, and updates `thread_table` from it in one statement. Each page is committed separately. A row counts as processed once `n_cleaned_words` is not NULL, so an interrupted run resumes where it stopped. At the end it logs a per-city check (unprocessed rows, mass-mention, mention-only, link-only and 1–4 content-word threads).
+
+At the end the script runs `VACUUM ANALYZE thread_table` (switch: `RUN_VACUUM` at the top of the script). PostgreSQL does not overwrite updated rows in place, so updating roughly 139 million rows leaves as many dead row versions; `VACUUM` makes their space reusable (the file does not shrink), and `ANALYZE` collects planner statistics on the new columns for the downstream joins. If `RUN_VACUUM = False`, run the command manually outside a transaction.
+
+**Important:** `01_create_conversation_table.py` drops and recreates `thread_table`, which removes these columns. Whenever reconstruction is re-run, run the cleaning step again (`RUN_CLEANING=1`).
 
 ## Thread diagnostics
 

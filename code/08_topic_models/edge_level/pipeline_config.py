@@ -1,37 +1,101 @@
+"""Shared settings for the thread-based edge topic pipeline (London).
+
+Every stage imports its settings from here. Change values here, not in the
+stage scripts.
+
+Terms used throughout the pipeline:
+    thread              one conversation (conversation_id): a row of thread_table
+                        with its cleaned text
+    edge                an undirected user-user pair with at least one interaction
+    edge-thread link    a thread in which the two users of an edge interacted,
+                        with the number of interaction tweets
+    thread topic        the topic the model assigns to a thread
+    edge topic          the majority thread topic of an edge's threads
+    dominance           the share of the edge topic among the edge's threads
+
+Upstream requirement: 07_threads must have run, including
+04_clean_thread_text.py, which adds thread_text_cleaned, n_cleaned_words,
+n_content_words, n_mentions, max_mention_run, n_urls and thread_text_category
+to thread_table (01 provides n_tweets_total).
+"""
+
 from pathlib import Path
 
 # =============================================================================
-# DATA / DOCUMENT UNIT
+# DATA
 # =============================================================================
-# This package models one aggregated user-user edge document per observation.
-# Future pipelines should use the parallel DOCUMENT_UNIT = "edge_thread" branch
-# for one edge x conversation/thread document per observation.
-DOCUMENT_UNIT = "edge"
-
+CITY = "london"
 CONNECTION_PATH = "/home/ilyesvirag/twitter/venv/connection.json"
-SOURCE_TABLE = "interaction_edge_thread_corpus_london"
-TEXT_COLUMN = "edge_thread_cleaned"
-MIN_CLEANED_WORDS = 10
-ORDER_COLS = ("city", "user_id1", "user_id2")
+
+# Inputs
+INTERACTION_TABLE = "interaction_table"
+TWEET_TABLE = "tweet"
+THREAD_TABLE = "thread_table"
+THREAD_TEXT_COLUMN = "thread_text_cleaned"
+
+# Outputs of 00a (both are DROPPED and recreated by 00a)
+LINK_TABLE = "interaction_edge_thread_link_london"   # one row per edge-thread link
+EDGE_TABLE = "interaction_edge_london"               # one row per edge
+EDGE_CATEGORY_COLUMN = "edge_text_category"
+
+# Text categories. Threads: thread_table.thread_text_category, set by
+# 07_threads/04_clean_thread_text.py from the cleaned counts:
+#   topic        - at least one content word; topic threads enter the model
+#   link_only    - no content words, at least one URL
+#   mention_only - no content words, no URL, at least one mention
+#   no_text      - none of the above (no observed text)
+# Edges (00a): topic if the edge has at least one topic thread, otherwise the
+# same rules applied to the summed counts of its threads.
+THREAD_CATEGORY_COLUMN = "thread_text_category"      # column of thread_table
+TOPIC_CATEGORY = "topic"
+
+# The modelling population: topic threads of thread_table (city CITY) with at
+# least one edge-thread link, in this order. Every thread-level array of stages
+# 01-08 follows it, so that row i is always the same thread.
+ORDER_COLS = ("city", "conversation_id")
+
+# Text given to the embedding model and to c-TF-IDF. The stored text keeps a
+# single @USER per mention run for readability; the model does not see it
+# (see check_mention_bucketing.py: even one @USER pulls short texts together).
+MENTION_PLACEHOLDER = "@USER"
+STRIP_MENTIONS_FOR_MODEL = True
 
 # =============================================================================
 # DIRECTORY LAYOUT
 # =============================================================================
-# Stable project root. Keep model families and document units separate so that
-# the same corpus can later be compared with BERTopic, and edge-thread models
-# can be added without mixing outputs.
 ROOT_DIR = Path("/mnt/common-hdd/group-dirs/twitter-2025-project/topic_models/edge_level")
-UNIT_DIR = ROOT_DIR / DOCUMENT_UNIT
-SHARED_DIR = UNIT_DIR / "shared"                 # embeddings + UMAP for this document unit
-KMEANS_DIR = UNIT_DIR / "umap_kmeans"            # current UMAP + MiniBatchKMeans pipeline
-BERTOPIC_DIR = UNIT_DIR / "bertopic"              # reserved for future BERTopic pipeline
-TAXONOMY_DIR = UNIT_DIR / "taxonomy"              # final fine-topic labels + coarser substantive taxonomy
+UNIT_DIR = ROOT_DIR / "thread_based"
+SHARED_DIR = UNIT_DIR / "shared"                  # thread and edge index, embeddings, UMAP
+KMEANS_DIR = UNIT_DIR / "umap_kmeans"             # K selection and final models
+DESCRIPTIVES_DIR = UNIT_DIR / "corpus_descriptives"
+BERTOPIC_DIR = UNIT_DIR / "bertopic"              # reserved for a later comparison
+TAXONOMY_DIR = UNIT_DIR / "taxonomy"              # topic labels / taxonomy (later)
 
-for path in (ROOT_DIR, UNIT_DIR, SHARED_DIR, KMEANS_DIR, BERTOPIC_DIR, TAXONOMY_DIR):
+for path in (ROOT_DIR, UNIT_DIR, SHARED_DIR, KMEANS_DIR, DESCRIPTIVES_DIR,
+             BERTOPIC_DIR, TAXONOMY_DIR):
     path.mkdir(parents=True, exist_ok=True)
 
-# Backward-compatible alias used by no final script; avoid using it in new code.
-BASE_DIR = UNIT_DIR
+# =============================================================================
+# DUPLICATE THREAD TEXTS
+# =============================================================================
+# Different threads can have identical model texts (e.g. the same promotional
+# template posted many times). Each distinct thread text is embedded, projected
+# and clustered once. In fitting and in c-TF-IDF a distinct text counts with
+# weight log(1 + number of threads with that text), so repeated texts still
+# matter without dominating. Every thread then gets the topic of its text.
+DUPLICATE_WEIGHTING = "log1p"
+
+# =============================================================================
+# EDGE TOPIC (aggregation of thread topics, stage 05)
+# =============================================================================
+# Two edge topics are computed for every edge with at least one topic thread:
+#   weighted   - each thread counts with the number of the edge's interaction
+#                tweets in it
+#   unweighted - each thread counts once
+# Ties: the topic whose threads lie closer to their centroid (smaller mean
+# distance) wins; a remaining tie goes to the lower topic number.
+# edge_aggregated marks edges with more than one topic thread, i.e. edges whose
+# topic comes from a vote rather than from a single thread.
 
 # =============================================================================
 # EMBEDDINGS
@@ -41,10 +105,10 @@ MAX_SEQ_LENGTH = 128
 EMBEDDING_DIM = 384
 EMBED_BATCH_SIZE = 64
 DB_FETCH_SIZE = 10_000
-EMBED_FLUSH_EVERY = 100_000
+EMBED_FLUSH_EVERY = 100_000          # distinct texts between progress saves
 
 # =============================================================================
-# UMAP
+# UMAP (fitted on a sample of distinct texts, applied to all distinct texts)
 # =============================================================================
 UMAP_TRAIN_SIZE = 5_000_000
 UMAP_RANDOM_STATE = 12345
@@ -64,15 +128,15 @@ KMEANS_N_INIT = 10
 KMEANS_MAX_ITER = 300
 KMEANS_REASSIGNMENT_RATIO = 0.01
 SILHOUETTE_REPS = 10
-SILHOUETTE_SAMPLE_N = 100_000
+SILHOUETTE_SAMPLE_N = 100_000        # distinct texts per sample, drawn with p ~ weight
 SILHOUETTE_BASE_SEED = 24680
 ASSIGN_CHUNK_SIZE = 1_000_000
 
-# Final fit used by 05_finalize_selected_model.py.
-# Set these MANUALLY after inspecting 04_select_k_multiseed.py outputs.
-# The requested model must already exist in KMEANS_DIR / "k_selection".
-FINAL_K = 175
-FINAL_FIT_SEED = 102345
+# Final models used by stages 05-08 and 10. Set MANUALLY after inspecting the
+# 04 outputs, as {K: fit_seed}; each model must exist in KMEANS_DIR / "k_selection".
+# One entry = one final model; several entries = a cross-K comparison (stage 10).
+# Example: FINAL_MODELS = {150: 62345, 175: 12345}
+FINAL_MODELS = {}
 
 # =============================================================================
 # FINAL-MODEL DIAGNOSTICS
@@ -83,13 +147,15 @@ LOW_CONFIDENCE_QUANTILE = 0.85
 # =============================================================================
 # TOPIC REPRESENTATION
 # =============================================================================
-VOCAB_SAMPLE_PER_TOPIC = 5_000
+VOCAB_SAMPLE_SIZE = 2_000_000        # distinct texts used to fit the shared vocabulary
+VOCAB_RANDOM_STATE = 12345
 MAX_FEATURES = 100_000
 NGRAM_RANGE = (1, 2)
 TOP_N_TERMS = 25
-N_RANDOM_EXAMPLES = 10
 REPRESENTATION_FETCH_SIZE = 25_000
 
-# Semantic examples
+# Examples (drawn from distinct texts, so the same text is never shown twice)
+N_RANDOM_EXAMPLES = 10
+EXAMPLE_RANDOM_STATE = 12346
 EXAMPLE_QUANTILES = {"core": 0.10, "typical": 0.50, "periphery": 0.90}
 N_EXAMPLES_PER_BAND = 5

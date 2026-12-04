@@ -12,9 +12,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 PYTHON="/home/ilyesvirag/twitter/venv/bin/python"
 
 # Steps to run (1 = yes, 0 = no)
-RUN_RECONSTRUCTION=0
+RUN_RECONSTRUCTION=1
 RUN_STATS=1
 RUN_NOTEBOOK=1
+# Adds cleaned-text columns to thread_table. Re-run after every RUN_RECONSTRUCTION=1,
+# because reconstruction drops and recreates thread_table.
+RUN_CLEANING=1
 
 # Saved outputs
 OUTPUT_DIR="/mnt/common-hdd/group-dirs/twitter-2025-project/thread_statistics"
@@ -34,6 +37,14 @@ LOG_FILE="$LOG_DIR/thread_pipeline_$(date +%Y%m%d_%H%M%S).log"
 
     if [[ "$RUN_RECONSTRUCTION" == 1 ]]; then
         "$PYTHON" -u 01_create_conversation_table.py
+    fi
+
+    # =========================================================================
+    # 1b. CLEAN THREAD TEXT (adds columns to thread_table)
+    # =========================================================================
+
+    if [[ "$RUN_CLEANING" == 1 ]]; then
+        "$PYTHON" -u 04_clean_thread_text.py
     fi
 
     # =========================================================================

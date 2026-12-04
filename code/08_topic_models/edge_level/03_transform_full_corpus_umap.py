@@ -1,191 +1,99 @@
 #!/usr/bin/env python3
-"""Restartable full-corpus transform with the fitted 5M UMAP model."""
+"""Restartable UMAP transform of all distinct-text embeddings with the fitted model.
+
+Writes shared/umap_5d_unique.npy (n_unique_texts, 5). Thread-level coordinates
+are never stored: thread i has the coordinates of its distinct text
+doc_to_unique[i].
+"""
 
 import gc
 import json
 import pickle
-import shutil
 import time
-from pathlib import Path
 
 import numpy as np
 
-from pipeline_config import SHARED_DIR, UMAP_N_COMPONENTS, UMAP_TRANSFORM_CHUNK
+from pipeline_config import SHARED_DIR, EMBEDDING_DIM, UMAP_N_COMPONENTS, UMAP_TRANSFORM_CHUNK
+from topic_utils import log
 
-OUTPUT_DIR = SHARED_DIR
-EMBEDDINGS_PATH = OUTPUT_DIR / "embeddings_384d.npy"
-UMAP_MODEL_PATH = OUTPUT_DIR / "umap_model_train_5m.pkl"
-UMAP_OUTPUT_PATH = OUTPUT_DIR / "umap_5d.npy"
-PROGRESS_PATH = OUTPUT_DIR / "umap_transform_progress.json"
-METADATA_PATH = OUTPUT_DIR / "umap_transform_metadata.json"
-
-N_COMPONENTS = UMAP_N_COMPONENTS
-CHUNK_SIZE = UMAP_TRANSFORM_CHUNK
+EMBEDDINGS_PATH = SHARED_DIR / "embeddings_unique_384d.npy"
+UMAP_MODEL_PATH = SHARED_DIR / "umap_model_train.pkl"
+UMAP_TRAIN_METADATA_PATH = SHARED_DIR / "umap_train_metadata.json"
+OUTPUT_PATH = SHARED_DIR / "umap_5d_unique.npy"
+PROGRESS_PATH = SHARED_DIR / "umap_transform_progress.json"
+METADATA_PATH = SHARED_DIR / "umap_transform_metadata.json"
 
 
-def gib(n):
-    return n / (1024 ** 3)
-
-
-def available_ram_bytes():
-    with open("/proc/meminfo") as f:
-        for line in f:
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) * 1024
-    return None
-
-
-def resources(label):
-    disk = shutil.disk_usage(OUTPUT_DIR)
-    ram = available_ram_bytes()
-    ram_text = f"{gib(ram):.1f} GiB" if ram else "unknown"
-    print(
-        f"[{label}] available RAM={ram_text}; "
-        f"disk free={gib(disk.free):.1f} GiB / total={gib(disk.total):.1f} GiB",
-        flush=True,
-    )
-
-
-def load_inputs():
-    if not EMBEDDINGS_PATH.exists():
-        raise FileNotFoundError(EMBEDDINGS_PATH)
-    if not UMAP_MODEL_PATH.exists():
-        raise FileNotFoundError(UMAP_MODEL_PATH)
+def main():
+    if not UMAP_TRAIN_METADATA_PATH.exists():
+        raise FileNotFoundError("UMAP is not trained: run 02_train_umap_5m.py.")
+    train_meta = json.loads(UMAP_TRAIN_METADATA_PATH.read_text())
+    index_created = train_meta["index_created"]
 
     embeddings = np.load(EMBEDDINGS_PATH, mmap_mode="r")
-    if embeddings.ndim != 2 or embeddings.shape[1] != 384:
-        raise RuntimeError(f"Unexpected embedding shape: {embeddings.shape}")
+    n = embeddings.shape[0]
+    if embeddings.shape[1] != EMBEDDING_DIM or n != int(train_meta["n_unique_texts"]):
+        raise RuntimeError(f"Embedding shape {embeddings.shape} does not match the UMAP model.")
 
-    print(f"Loading fitted UMAP model: {UMAP_MODEL_PATH}", flush=True)
-    t0 = time.time()
+    # Resume, finish, or start
+    if OUTPUT_PATH.exists():
+        output = np.lib.format.open_memmap(OUTPUT_PATH, mode="r+")
+        if output.shape != (n, UMAP_N_COMPONENTS):
+            raise RuntimeError(f"Existing output shape {output.shape} is unexpected.")
+        if not PROGRESS_PATH.exists():
+            meta = json.loads(METADATA_PATH.read_text()) if METADATA_PATH.exists() else {}
+            if meta.get("index_created") == index_created:
+                log("umap_5d_unique.npy already complete; nothing to do.")
+                return
+            raise RuntimeError("UMAP output exists without matching completion metadata.")
+        progress = json.loads(PROGRESS_PATH.read_text())
+        if progress.get("index_created") != index_created:
+            raise RuntimeError("UMAP transform progress belongs to an older index.")
+        row = int(progress["completed_rows"])
+        log(f"Resuming at distinct text {row:,}.")
+    else:
+        if PROGRESS_PATH.exists():
+            raise RuntimeError("Progress file exists but umap_5d_unique.npy is missing.")
+        output = np.lib.format.open_memmap(OUTPUT_PATH, mode="w+", dtype=np.float32,
+                                           shape=(n, UMAP_N_COMPONENTS))
+        row = 0
+
+    log(f"Loading fitted UMAP model: {UMAP_MODEL_PATH}")
     with open(UMAP_MODEL_PATH, "rb") as f:
         reducer = pickle.load(f)
-    print(f"Model loaded in {(time.time()-t0)/60:.2f} min.", flush=True)
+    if reducer.n_components != UMAP_N_COMPONENTS:
+        raise RuntimeError(f"UMAP n_components={reducer.n_components}, expected {UMAP_N_COMPONENTS}")
 
-    if reducer.n_components != N_COMPONENTS:
-        raise RuntimeError(f"UMAP n_components={reducer.n_components}, expected 5")
+    def save_progress(completed):
+        PROGRESS_PATH.write_text(json.dumps({
+            "completed_rows": int(completed), "n_unique_texts": int(n),
+            "index_created": index_created}, indent=2))
 
-    return embeddings, reducer
-
-
-def open_output(n_docs):
-    expected = (n_docs, N_COMPONENTS)
-
-    if UMAP_OUTPUT_PATH.exists():
-        output = np.lib.format.open_memmap(UMAP_OUTPUT_PATH, mode="r+")
-        if output.shape != expected:
-            raise RuntimeError(f"Existing output shape {output.shape}, expected {expected}")
-
-        if not PROGRESS_PATH.exists():
-            if not METADATA_PATH.exists() or int(json.loads(METADATA_PATH.read_text())["n_documents"]) != n_docs:
-                raise RuntimeError("UMAP output exists without matching completion metadata; refusing to assume it is complete.")
-            print("umap_5d.npy already complete; nothing to do.", flush=True)
-            return output, n_docs
-
-        progress = json.loads(PROGRESS_PATH.read_text())
-        start_row = int(progress["completed_rows"])
-        print(f"Resuming at row {start_row:,}.", flush=True)
-        return output, start_row
-
-    if PROGRESS_PATH.exists():
-        raise RuntimeError("Progress file exists but umap_5d.npy is missing.")
-
-    output = np.lib.format.open_memmap(
-        UMAP_OUTPUT_PATH,
-        mode="w+",
-        dtype=np.float32,
-        shape=expected,
-    )
-    output.flush()
-    PROGRESS_PATH.write_text(json.dumps({
-        "completed_rows": 0,
-        "n_documents": n_docs,
-        "chunk_size": CHUNK_SIZE,
-    }, indent=2))
-    return output, 0
-
-
-def transform_all(embeddings, reducer, output, start_row):
-    n_docs = embeddings.shape[0]
-    if start_row == n_docs:
-        return
-
-    session_start = time.time()
-    session_start_row = start_row
-    row = start_row
-    total_chunks = (n_docs + CHUNK_SIZE - 1) // CHUNK_SIZE
-
-    while row < n_docs:
-        chunk_no = row // CHUNK_SIZE + 1
-        end = min(row + CHUNK_SIZE, n_docs)
-        t0 = time.time()
-
-        x = np.asarray(embeddings[row:end], dtype=np.float32)
-        y = reducer.transform(x).astype(np.float32, copy=False)
-        output[row:end] = y
+    save_progress(row)
+    started, start_row = time.time(), row
+    while row < n:
+        end = min(row + UMAP_TRANSFORM_CHUNK, n)
+        output[row:end] = reducer.transform(
+            np.asarray(embeddings[row:end], dtype=np.float32)).astype(np.float32, copy=False)
         output.flush()
         row = end
-
-        elapsed = max(time.time() - session_start, 1e-9)
-        rate = (row - session_start_row) / elapsed
-        eta_h = (n_docs - row) / rate / 3600 if rate > 0 else float("nan")
-        chunk_min = (time.time() - t0) / 60
-        ram = available_ram_bytes()
-        ram_text = f"{gib(ram):.1f} GiB" if ram else "unknown"
-
-        PROGRESS_PATH.write_text(json.dumps({
-            "completed_rows": row,
-            "n_documents": n_docs,
-            "chunk_size": CHUNK_SIZE,
-            "completed_fraction": row / n_docs,
-            "session_docs_per_second": rate,
-            "eta_hours": eta_h,
-        }, indent=2))
-
-        print(
-            f"Chunk {chunk_no:,}/{total_chunks:,}: "
-            f"{row:,}/{n_docs:,} ({row/n_docs:.2%}); "
-            f"chunk={chunk_min:.2f} min; rate={rate:.1f} docs/s; "
-            f"ETA={eta_h:.1f} h; available RAM={ram_text}",
-            flush=True,
-        )
-
-        del x, y
-        if chunk_no % 10 == 0:
+        save_progress(row)
+        rate = (row - start_row) / max(time.time() - started, 1e-9)
+        eta = (n - row) / rate / 3600 if rate else float("nan")
+        log(f"  {row:,}/{n:,} ({row / n:.2%}); {rate:.1f} texts/s; ETA={eta:.1f} h")
+        if (row // UMAP_TRANSFORM_CHUNK) % 10 == 0:
             gc.collect()
 
     output.flush()
     METADATA_PATH.write_text(json.dumps({
-        "n_documents": n_docs,
-        "embedding_dimensions": embeddings.shape[1],
-        "umap_dimensions": N_COMPONENTS,
-        "chunk_size": CHUNK_SIZE,
-        "embedding_path": str(EMBEDDINGS_PATH),
+        "n_unique_texts": int(n),
+        "umap_dimensions": UMAP_N_COMPONENTS,
+        "chunk_size": UMAP_TRANSFORM_CHUNK,
+        "index_created": index_created,
         "umap_model_path": str(UMAP_MODEL_PATH),
-        "output_path": str(UMAP_OUTPUT_PATH),
     }, indent=2))
     PROGRESS_PATH.unlink(missing_ok=True)
-    print(f"Full transform complete: {UMAP_OUTPUT_PATH}", flush=True)
-
-
-def main():
-    print("=" * 88, flush=True)
-    print("FULL-CORPUS UMAP TRANSFORM", flush=True)
-    print("=" * 88, flush=True)
-    print(f"Chunk size: {CHUNK_SIZE:,}", flush=True)
-    resources("START")
-
-    embeddings, reducer = load_inputs()
-    print(f"Embedding matrix: {embeddings.shape}", flush=True)
-
-    output, start_row = open_output(embeddings.shape[0])
-    resources("TRANSFORM START")
-    transform_all(embeddings, reducer, output, start_row)
-    resources("END")
-
-    del output, reducer, embeddings
-    gc.collect()
-    print("DONE", flush=True)
+    log(f"Full transform complete: {OUTPUT_PATH}")
 
 
 if __name__ == "__main__":
