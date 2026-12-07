@@ -56,7 +56,7 @@ ORDER_COLS = ("city", "conversation_id")
 
 # Text given to the embedding model and to c-TF-IDF. The stored text keeps a
 # single @USER per mention run for readability; the model does not see it
-# (see check_mention_bucketing.py: even one @USER pulls short texts together).
+# (a check with the embedding model showed that even one @USER pulls short texts together).
 MENTION_PLACEHOLDER = "@USER"
 STRIP_MENTIONS_FOR_MODEL = True
 
