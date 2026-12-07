@@ -28,13 +28,29 @@ bash run_thread_pipeline.sh
 ```
 
 
-## Conversation reconstruction
+## Conversation reconstruction (`01_create_conversation_table.py`)
 
-The input is the PostgreSQL `tweet` table, deduplicated by `(city, tweet_id)`. Original tweets, replies and quotes contribute to the observed conversation text in chronological order. Retweets are excluded from this text but may help reconstruct missing root text.
+- The script takes all tweets and groups them by `conversation_id`. Each group is one conversation.
+- A tweet without a `conversation_id` gets its own `tweet_id` as one. A root tweet then lands with its replies, and every other such tweet becomes a single-tweet conversation.
+- When the root tweet is missing, the script tries to recover its text from retweets.
+- The output is `thread_table`, with one row per conversation. Each row holds the conversation's text, its tweet and user counts, its duration, and whether the root was observed.
 
-**Missing `conversation_id`.** A tweet without `conversation_id` gets its own `tweet_id` as `conversation_id` (retweets excepted); `n_tweets_imputed` counts these tweets per conversation. Because a conversation's id is the `tweet_id` of its root, a root tweet with a missing `conversation_id` joins the conversation of its replies, and any other such tweet becomes a single-tweet conversation. When a tweet has several rows, a row with an observed `conversation_id` is preferred. This rule changes the counts of the empirical summary below until the pipeline is rerun.
+**`thread_table` columns:**
 
-The resulting `thread_table` contains observed tweet and user counts (`n_tweets_core`; `n_tweets_total` also counts a root reconstructed from retweets; `n_tweets_imputed`, see below), conversation duration, root-observation and reconstruction indicators, `core_thread_text` and `corrected_thread_text`.
+| Column | Content |
+|---|---|
+| `n_tweets_core` | Tweets in the conversation (retweets not counted) |
+| `n_tweets_total` | The same, plus 1 if the root was recovered from retweets |
+| `n_tweets_imputed` | Tweets whose `conversation_id` was filled in |
+| `n_reply`, `n_quote` | Replies and quotes |
+| `n_users_core` | Distinct users |
+| `has_root` | The root tweet is in the data |
+| `n_retweet`, `has_retweet` | Retweets of the root |
+| `root_text`, `root_text_source` | Root text, and where it came from (`observed` or `retweet`) |
+| `root_reconstructed` | The root text was recovered from retweets |
+| `first_created_at`, `last_created_at`, `duration_minutes` | First and last tweet, and the time between them |
+| `core_thread_text` | Joined text of the tweets in the data |
+| `corrected_thread_text` | The same, with the recovered root text in front when there is one |
 
 ## Cleaned thread text (`04_clean_thread_text.py`)
 
@@ -87,21 +103,23 @@ All statistics are reported by city. The notebook reads these CSVs, displays dis
 
 ## Empirical summary
 
-**Source:** `02_calculate_thread_stats.py` pipeline log (`/thread_statistics/logs fodler`) and `03_thread_descriptives_executed.ipynb`. 
+**Source:** `02_calculate_thread_stats.py` pipeline log (`thread_statistics/logs` folder) and `03_thread_descriptives_executed.ipynb`. 
 
-We have **139.2 million observed conversations** across Amsterdam, London and Portland. These are conversations reconstructed from the available tweets, not necessarily complete Twitter threads. The following table combines the pipeline log's conversation and root-reconstruction counts with the notebook's cross-city comparisons.
+We have **139.4 million observed conversations** across Amsterdam, London and Portland. These are conversations reconstructed from the available tweets, not necessarily complete Twitter threads. The following table combines the pipeline log's conversation and root-reconstruction counts with the notebook's cross-city comparisons.
 
 | Measure | Amsterdam | London | Portland |
 |---|---:|---:|---:|
-| Observed tweets | 20,936,901 | 129,941,246 | 16,022,182 |
-| Conversations | 17,717,944 | 107,353,003 | 14,166,116 |
+| Observed tweets | 20,936,901 | 130,147,073 | 16,023,618 |
+| Conversations | 17,717,944 | 107,558,805 | 14,167,552 |
 | Single-tweet conversations | 90.7% | 89.7% | 93.0% |
-| Multi-tweet conversations | 1,645,301 | 11,085,182 | 987,137 |
+| Multi-tweet conversations | 1,645,301 | 11,085,197 | 987,137 |
 | Multi-user conversations | 0.94% | 1.45% | 0.65% |
 | Conversations with observed root | 74.8% | 75.1% | 79.5% |
 | Roots reconstructed from retweets | 1,952 | 4,257 | 130 |
 | Root recovery among missing-root conversations with retweet evidence | 99.74% | 99.91% | 100.00% |
 | 99th percentile of conversation duration | 12.8 h | 17.4 h | 8.0 h |
+
+**Imputed conversations.** The `conversation_id` imputation adds 205,802 conversations (205,827 tweets) in London and 1,436 in Portland; almost all are single-tweet conversations whose only tweet is its own root, so the shares above move by less than 0.05 percentage points. Amsterdam has no tweets without `conversation_id`. The *source tweet table* section of the `02_calculate_thread_stats.py` log still counts only rows with a non-missing `conversation_id` (London: 129,941,246 tweets, 107,353,003 conversations), so its counts differ from the thread-level ones above.
 
 **Main patterns.** Conversation sizes are highly skewed: approximately 90–93% contain only one observed non-retweet tweet. Multi-user conversations are particularly rare (0.65–1.45% of all conversations), even among the much larger London sample. The original root tweet is observed in roughly three-quarters of conversations, with somewhat higher coverage in Portland. Although retweet-based recovery succeeds in almost every missing-root case *where suitable retweet evidence exists*, it reconstructs only a few thousand roots across the three cities and therefore does not substantially reduce overall root missingness.
 
